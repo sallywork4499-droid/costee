@@ -301,20 +301,34 @@
 
   /** Khoản chi có nằm trong ngân sách tháng không (mọi khoản chi, trừ hạng mục loại ra như Đầu tư). */
   function inBudget(x) { return (state.settings.excludeFromBudget || []).indexOf(x.category) < 0; }
+  /** Khoản "ghi trước": được ghi từ trước ngày chi (vd ghi tiền nhà cho ngày 27 từ đầu tháng). */
+  function isPlanned(x) { return !!x.createdAt && x.createdAt < parseYmd(x.date).getTime(); }
 
   /**
-   * Mức chi tự điều chỉnh của một ngày ds ('yyyy-mm-dd'):
-   *   (Ngân sách tháng − đã chi trong tháng trước ngày ds) ÷ số ngày còn lại tính cả ds.
-   * Tiêu lố hôm trước → các ngày sau giảm; tiêu ít → các ngày sau tăng.
+   * Ngân sách của một ngày ds ('yyyy-mm-dd') trong tháng của nó:
+   *   mức ngày = (Ngân sách tháng − đã chi trước ngày ds − khoản ghi trước từ ngày ds trở đi) ÷ số ngày còn lại tính cả ds
+   * Khoản ghi trước được giữ chỗ ngay từ lúc ghi, nên đến đúng ngày chi nó không bị tính là tiêu lố.
    */
-  function allowanceOn(ds) {
+  function dayBudget(ds) {
     var budget = +state.settings.monthlyBudget || 0;
-    if (!budget) return 0;
-    var d = parseYmd(ds), y = d.getFullYear(), m = d.getMonth();
-    var r = monthRange(y, m);
-    var before = sum(expenses(r[0], ds).filter(function (x) { return x.date < ds && inBudget(x); }));
-    return Math.max(0, (budget - before) / (daysInMonth(y, m) - d.getDate() + 1));
+    var d = parseYmd(ds), y = d.getFullYear(), m = d.getMonth(), r = monthRange(y, m);
+    var list = expenses(r[0], r[1]).filter(inBudget);
+    var before = 0, reserved = 0, reservedN = 0, spent = 0, plannedToday = 0;
+    list.forEach(function (x) {
+      var a = +x.amount || 0;
+      if (x.date < ds) before += a;
+      else if (isPlanned(x)) { reserved += a; if (x.date > ds) reservedN++; else plannedToday += a; }
+      else if (x.date === ds) spent += a;
+    });
+    var daysLeft = daysInMonth(y, m) - d.getDate() + 1;
+    return {
+      budget: budget, daysLeft: daysLeft, before: before, spent: spent,
+      reserved: reserved, reservedFuture: reserved - plannedToday, reservedN: reservedN, plannedToday: plannedToday,
+      allowance: budget ? Math.max(0, (budget - before - reserved) / daysLeft) : 0,
+      left: budget - before - reserved - spent   // còn lại của tháng sau khi trừ cả hôm nay và các khoản ghi trước
+    };
   }
+  function allowanceOn(ds) { return dayBudget(ds).allowance; }
 
   /** Tình hình tháng hiện tại + mức chi mỗi ngày tự điều chỉnh theo số tiền còn lại. */
   function monthSnapshot() {
@@ -324,24 +338,24 @@
     var monthTx = expenses(r[0], r[1]).filter(inBudget);
     var spent = sum(monthTx);
     var budget = +state.settings.monthlyBudget || 0;
-    var spentBeforeToday = sum(monthTx.filter(function (x) { return x.date < t; }));
-    var todayTx = monthTx.filter(function (x) { return x.date === t; });
-    var spentToday = sum(todayTx);
-    var daysLeft = dim - day + 1;
-    // Mức hôm nay: chốt từ đầu ngày, không đổi khi ghi thêm khoản chi trong ngày
-    var allowance = budget ? Math.max(0, (budget - spentBeforeToday) / daysLeft) : 0;
-    // Số tiền còn lại của tháng sau khi trừ cả hôm nay, và mức cho các ngày tới (cập nhật ngay mỗi lần ghi chi)
-    var leftAfterToday = budget - spentBeforeToday - spentToday;
+    var db = dayBudget(t);
+    var daysLeft = db.daysLeft;
+    // Mức hôm nay: (ngân sách − đã chi trước hôm nay − khoản ghi trước) ÷ số ngày còn lại; không đổi khi ghi chi trong ngày
+    var allowance = db.allowance;
+    // Chi hôm nay (không tính khoản ghi trước của hôm nay – đã được giữ chỗ) và mức cho các ngày tới
+    var spentToday = db.spent;
+    var leftAfterToday = db.left;
     var nextAllowance = budget && daysLeft > 1 ? Math.max(0, leftAfterToday / (daysLeft - 1)) : 0;
-    // Dự báo cuối tháng: chỉ ngoại suy các khoản nhỏ (≤ 1tr); khoản lớn một lần cộng nguyên
-    var oneOff = sum(monthTx.filter(function (x) { return x.amount > 1000000; }));
-    var routine = sum(monthTx.filter(function (x) { return x.amount <= 1000000; }));
-    var projected = oneOff + (day > 0 ? routine / day * dim : 0);
+    // Dự báo cuối tháng: khoản lớn (> 1tr) và khoản ghi trước cộng nguyên; khoản nhỏ đã chi thì ngoại suy theo nhịp
+    var fixed = sum(monthTx.filter(function (x) { return x.amount > 1000000 || isPlanned(x) || x.date > t; }));
+    var routine = sum(monthTx.filter(function (x) { return !(x.amount > 1000000 || isPlanned(x) || x.date > t); }));
+    var projected = fixed + (day > 0 ? routine / day * dim : 0);
     return {
       y: y, m: m, from: r[0], to: r[1], dim: dim, day: day, daysLeft: daysLeft, isLastDay: daysLeft === 1,
-      spent: spent, budget: budget, spentToday: spentToday, todayTx: todayTx,
-      spentBeforeToday: spentBeforeToday, allowance: allowance, projected: projected,
+      spent: spent, budget: budget, spentToday: spentToday,
+      spentBeforeToday: db.before, allowance: allowance, projected: projected,
       nextAllowance: nextAllowance, leftAfterToday: leftAfterToday,
+      reservedFuture: db.reservedFuture, reservedN: db.reservedN, plannedToday: db.plannedToday,
       remaining: budget - spent, monthTx: monthTx, saved: sum(savedIn(r[0], r[1]))
     };
   }
@@ -391,7 +405,7 @@
     var sub = (showDate ? DOW[d.getDay()] + ' ' + pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + ' · ' : '') + esc(t.category);
     return '<li><button type="button" class="tx" data-edit="' + esc(t.id) + '">' +
       '<span class="ic ' + catTint(t.category) + '">' + catIcon(t.category) + '</span>' +
-      '<span class="mid"><span class="t1">' + esc(t.note || t.category) + (t.type === 'saved' ? '<span class="tag green">để dành</span>' : t.amount >= 1000000 ? '<span class="tag">khoản lớn</span>' : '') + '</span><span class="t2">' + sub + '</span></span>' +
+      '<span class="mid"><span class="t1">' + esc(t.note || t.category) + (t.type === 'saved' ? '<span class="tag green">để dành</span>' : isPlanned(t) ? '<span class="tag">ghi trước</span>' : t.amount >= 1000000 ? '<span class="tag">khoản lớn</span>' : '') + '</span><span class="t2">' + sub + '</span></span>' +
       '<span class="amt num' + (t.type === 'saved' ? ' saved' : '') + '">' + (t.type === 'saved' ? '+' : '−') + money(t.amount) + '</span>' +
       '</button></li>';
   }
@@ -458,7 +472,8 @@
     if (s.budget) {
       html += '<div class="hero-wrap"><button type="button" class="soft-card" data-go="report"><span class="sc-ic">' + ART.leaf + '</span>' +
         '<span class="sc-t"><b>Mức chi mỗi ngày: <span class="num">' + money(s.allowance) + '</span></b><span>' +
-        (s.allowance ? 'Ngân sách còn lại ÷ ' + s.daysLeft + ' ngày còn lại' : 'Đã dùng hết ngân sách của tháng') + '</span></span><span class="chev">›</span></button>' +
+        (s.allowance ? 'Ngân sách còn lại ÷ ' + s.daysLeft + ' ngày còn lại' : 'Đã dùng hết ngân sách của tháng') +
+        (s.reservedN ? '<br>Đã giữ trước ' + money(s.reservedFuture) + ' cho ' + s.reservedN + ' khoản ghi trước' : '') + '</span></span><span class="chev">›</span></button>' +
         progress(s.spentToday, s.allowance, tSt) +
         '<div class="budget-sub"><span>Hôm nay đã dùng <b class="num">' + money(s.spentToday) + '</b></span><span class="status ' + tSt + '">' + statusLabel(tSt) + '</span></div>' +
         nextHtml(s) + '</div>';
@@ -521,8 +536,8 @@
     var html = '', got = 0, past = 0;
     for (var i = 0; i < 7; i++) {
       var d = addDays(now, i - dow), ds = ymd(d);
-      var spent = sum(state.tx.filter(function (x) { return x.date === ds && x.type !== 'saved' && inBudget(x); }));
-      var lim = ds > t ? 0 : allowanceOn(ds);
+      var db = ds > t ? null : dayBudget(ds);
+      var spent = db ? db.spent : 0, lim = db ? db.allowance : 0;
       var cls = '', ic = '';
       if (ds > t) { cls = 'future'; }
       else if (spent <= lim || (ds === t && !spent)) { cls = 'ok'; ic = '✓'; if (ds < t) got++; }
@@ -1025,6 +1040,9 @@
     closeSheet();
     if (form.type === 'saved') {
       toast('Tuyệt! Đã để dành ' + money(amount) + ' 🌱', 'proud');
+    } else if (date > today() && state.settings.monthlyBudget && inBudget(t)) {
+      var sp = monthSnapshot();
+      toast('Đã ghi trước ' + money(amount) + ' · mức hôm nay ' + money(sp.allowance), 'ok');
     } else if (date === today() && state.settings.monthlyBudget) {
       var s = monthSnapshot(), left = s.allowance - s.spentToday;
       toast('Đã lưu ' + money(amount) + ' · ' + (left >= 0 ? 'hôm nay còn ' + money(left) : 'vượt mức hôm nay ' + money(-left) + ' · ' + nextLine(s).toLowerCase()), left >= 0 ? 'ok' : 'shocked');
