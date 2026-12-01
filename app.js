@@ -127,21 +127,35 @@
     { name: 'Nhà ở', icon: '🏠' }, { name: 'Hoá đơn', icon: '🧾' }, { name: 'Mua sắm', icon: '🛍️' },
     { name: 'Làm đẹp', icon: '💄' }, { name: 'Sức khoẻ', icon: '💊' }, { name: 'Học tập', icon: '📚' },
     { name: 'Giải trí', icon: '🎬' }, { name: 'Du lịch', icon: '✈️' }, { name: 'Quà tặng', icon: '🎁' },
-    { name: 'Gia đình', icon: '👨‍👩‍👧' }, { name: 'Khác', icon: '📦' }
+    { name: 'Gia đình', icon: '👨‍👩‍👧' }, { name: 'Đầu tư', icon: '📈' }, { name: 'Khác', icon: '📦' }
   ];
   var DEFAULT_SETTINGS = {
     monthlyBudget: 0,          // người dùng tự đặt
     categories: DEFAULT_CATEGORIES,
     budgets: [],               // người dùng tự thêm nhóm hạn mức
-    // Hạng mục không tính vào "chi tiêu sinh hoạt" khi tính tiền được chi mỗi ngày
-    excludeFromDaily: ['Nhà ở'],
+    // Hạng mục nằm ngoài ngân sách tháng (không tính vào mức chi mỗi ngày), mặc định: Đầu tư
+    excludeFromBudget: ['Đầu tư'],
     updatedAt: 0
   };
+
+  /** Gộp cài đặt với mặc định. Cài đặt cũ (trước khi có excludeFromBudget) được bổ sung hạng mục "Đầu tư". */
+  function withDefaults(s) {
+    s = s || {};
+    var o = Object.assign({}, DEFAULT_SETTINGS, s);
+    if (!s.excludeFromBudget) {
+      o.excludeFromBudget = ['Đầu tư'];
+      if (o.categories && !o.categories.some(function (c) { return c.name === 'Đầu tư'; })) {
+        o.categories = o.categories.concat([{ name: 'Đầu tư', icon: '📈' }]);
+      }
+    }
+    delete o.excludeFromDaily;
+    return o;
+  }
 
   /* ================= State ================= */
   var state = {
     tx: store.get('tx', []),
-    settings: Object.assign({}, DEFAULT_SETTINGS, store.get('settings', {})),
+    settings: withDefaults(store.get('settings', {})),
     queue: store.get('queue', []),
     conn: store.get('conn', { url: '', token: '' }),
     lastSync: store.get('lastSync', 0),
@@ -236,7 +250,7 @@
         state.tx = tx;
         var hasPendingSettings = state.queue.some(function (q) { return q.op === 'settings'; });
         if (j.settings && !hasPendingSettings) {
-          state.settings = Object.assign({}, DEFAULT_SETTINGS, j.settings);
+          state.settings = withDefaults(j.settings);
         } else if (!j.settings && !hasPendingSettings) {
           // Sheet chưa có cài đặt → đẩy cài đặt trên máy lên
           state.queue.push({ op: 'settings', settings: state.settings });
@@ -285,43 +299,65 @@
   }
   function statusLabel(st) { return st === 'over' ? '✕ Vượt' : st === 'warn' ? '⚠ Sắp hết' : '✓ Ổn'; }
 
-  /** Tình hình tháng hiện tại + tiền có thể chi mỗi ngày (giống công thức "Còn lại / số ngày" trong sheet cũ). */
+  /** Khoản chi có nằm trong ngân sách tháng không (mọi khoản chi, trừ hạng mục loại ra như Đầu tư). */
+  function inBudget(x) { return (state.settings.excludeFromBudget || []).indexOf(x.category) < 0; }
+
+  /**
+   * Mức chi tự điều chỉnh của một ngày ds ('yyyy-mm-dd'):
+   *   (Ngân sách tháng − đã chi trong tháng trước ngày ds) ÷ số ngày còn lại tính cả ds.
+   * Tiêu lố hôm trước → các ngày sau giảm; tiêu ít → các ngày sau tăng.
+   */
+  function allowanceOn(ds) {
+    var budget = +state.settings.monthlyBudget || 0;
+    if (!budget) return 0;
+    var d = parseYmd(ds), y = d.getFullYear(), m = d.getMonth();
+    var r = monthRange(y, m);
+    var before = sum(expenses(r[0], ds).filter(function (x) { return x.date < ds && inBudget(x); }));
+    return Math.max(0, (budget - before) / (daysInMonth(y, m) - d.getDate() + 1));
+  }
+
+  /** Tình hình tháng hiện tại + mức chi mỗi ngày tự điều chỉnh theo số tiền còn lại. */
   function monthSnapshot() {
     var now = new Date(), y = now.getFullYear(), m = now.getMonth();
     var r = monthRange(y, m), t = today();
     var dim = daysInMonth(y, m), day = now.getDate();
-    var monthTx = expenses(r[0], r[1]);
+    var monthTx = expenses(r[0], r[1]).filter(inBudget);
     var spent = sum(monthTx);
-    var exclude = state.settings.excludeFromDaily || [];
-    var isDaily = function (x) { return exclude.indexOf(x.category) < 0; };
     var budget = +state.settings.monthlyBudget || 0;
     var spentBeforeToday = sum(monthTx.filter(function (x) { return x.date < t; }));
     var todayTx = monthTx.filter(function (x) { return x.date === t; });
     var spentToday = sum(todayTx);
-    var dailyToday = sum(todayTx.filter(isDaily));
-    // Ngân sách sinh hoạt hằng ngày = ngân sách tháng trừ các khoản cố định đã có (phòng trọ...) hoặc hạn mức của chúng
-    var fixedLimit = 0;
-    (state.settings.budgets || []).forEach(function (b) {
-      var allFixed = b.cats.length && b.cats.every(function (c) { return exclude.indexOf(c) >= 0; });
-      if (allFixed) fixedLimit += +b.limit || 0;
-    });
-    var fixedSpent = sum(monthTx.filter(function (x) { return !isDaily(x); }));
-    var fixedReserve = Math.max(fixedLimit, fixedSpent);
-    var dailyBefore = sum(monthTx.filter(function (x) { return x.date < t && isDaily(x); }));
     var daysLeft = dim - day + 1;
-    var allowance = budget ? Math.max(0, (budget - fixedReserve - dailyBefore) / daysLeft) : 0;
-    // Dự báo cuối tháng: chỉ ngoại suy các khoản sinh hoạt nhỏ (≤ 1tr); khoản lớn một lần cộng nguyên
-    var dailyAll = monthTx.filter(isDaily);
-    var oneOff = sum(dailyAll.filter(function (x) { return x.amount > 1000000; }));
-    var routine = sum(dailyAll.filter(function (x) { return x.amount <= 1000000; }));
-    var projected = fixedReserve + oneOff + (day > 0 ? routine / day * dim : 0);
+    // Mức hôm nay: chốt từ đầu ngày, không đổi khi ghi thêm khoản chi trong ngày
+    var allowance = budget ? Math.max(0, (budget - spentBeforeToday) / daysLeft) : 0;
+    // Số tiền còn lại của tháng sau khi trừ cả hôm nay, và mức cho các ngày tới (cập nhật ngay mỗi lần ghi chi)
+    var leftAfterToday = budget - spentBeforeToday - spentToday;
+    var nextAllowance = budget && daysLeft > 1 ? Math.max(0, leftAfterToday / (daysLeft - 1)) : 0;
+    // Dự báo cuối tháng: chỉ ngoại suy các khoản nhỏ (≤ 1tr); khoản lớn một lần cộng nguyên
+    var oneOff = sum(monthTx.filter(function (x) { return x.amount > 1000000; }));
+    var routine = sum(monthTx.filter(function (x) { return x.amount <= 1000000; }));
+    var projected = oneOff + (day > 0 ? routine / day * dim : 0);
     return {
-      y: y, m: m, from: r[0], to: r[1], dim: dim, day: day, daysLeft: daysLeft,
-      dailyBase: budget ? Math.max(0, (budget - fixedReserve) / dim) : 0, isDaily: isDaily,
-      spent: spent, budget: budget, spentToday: spentToday, dailyToday: dailyToday, todayTx: todayTx,
+      y: y, m: m, from: r[0], to: r[1], dim: dim, day: day, daysLeft: daysLeft, isLastDay: daysLeft === 1,
+      spent: spent, budget: budget, spentToday: spentToday, todayTx: todayTx,
       spentBeforeToday: spentBeforeToday, allowance: allowance, projected: projected,
+      nextAllowance: nextAllowance, leftAfterToday: leftAfterToday,
       remaining: budget - spent, monthTx: monthTx, saved: sum(savedIn(r[0], r[1]))
     };
+  }
+
+  /** Câu ngắn về mức các ngày tới (hoặc số dư cuối tháng nếu hôm nay là ngày cuối). */
+  function nextLine(s) {
+    if (s.isLastDay) return s.leftAfterToday >= 0 ? 'Tháng này còn dư ' + money(s.leftAfterToday) : 'Tháng này vượt ' + money(-s.leftAfterToday);
+    return 'Từ mai: ' + money(s.nextAllowance) + '/ngày';
+  }
+  /** Dòng "Từ mai" trên thẻ mức chi, kèm mức tăng/giảm so với hôm nay. */
+  function nextHtml(s) {
+    if (s.isLastDay) return '<div class="next-line ' + (s.leftAfterToday >= 0 ? 'up' : 'down') + '">' + nextLine(s) + '</div>';
+    var delta = Math.round(s.nextAllowance - s.allowance);
+    var tag = Math.abs(delta) < 1000 ? '<span class="nl-d">giữ nguyên</span>'
+      : '<span class="nl-d">' + (delta > 0 ? '↑ ' : '↓ ') + money(Math.abs(delta)) + '</span>';
+    return '<div class="next-line ' + (delta >= 1000 ? 'up' : delta <= -1000 ? 'down' : '') + '"><span>Từ mai: <b class="num">' + money(s.nextAllowance) + '</b>/ngày</span>' + tag + '</div>';
   }
 
   function budgetRows(list) {
@@ -400,14 +436,15 @@
   function viewToday() {
     var s = monthSnapshot();
     var html = '';
-    var todayLeft = s.allowance - s.dailyToday;
-    var tSt = s.allowance ? budgetStatus(s.dailyToday, s.allowance) : (s.dailyToday > 0 ? 'over' : 'warn');
+    var todayLeft = s.allowance - s.spentToday;
+    var tSt = s.allowance ? budgetStatus(s.spentToday, s.allowance) : (s.spentToday > 0 ? 'over' : 'warn');
     var mood = !s.spentToday ? 'happy' : tSt === 'over' ? 'worried' : tSt === 'warn' ? 'ok' : 'happy';
     var head = !s.spentToday ? 'Hôm nay chưa chi đồng nào.' : 'Hôm nay bạn đã chi <span class="num">' + money(s.spentToday) + '</span>.';
     var sub = !s.budget ? 'Đặt ngân sách tháng để mình đồng hành cùng bạn nhé.'
-      : !s.allowance ? 'Ngân sách sinh hoạt tháng này đã hết – mình chậm lại một chút nhé.'
+      : !s.allowance ? 'Ngân sách tháng này đã hết – mình chậm lại một chút nhé.'
       : todayLeft >= 0 ? 'Bạn vẫn còn <b class="num">' + money(todayLeft) + '</b> cho hôm nay.'
-      : 'Đã quá mức hôm nay <b class="num">' + money(-todayLeft) + '</b>. Không sao, mai mình cân lại.';
+      : s.isLastDay ? 'Đã quá mức hôm nay <b class="num">' + money(-todayLeft) + '</b>. Tháng sau mình làm lại nhé.'
+      : 'Đã quá mức hôm nay <b class="num">' + money(-todayLeft) + '</b>. Các ngày còn lại sẽ còn <b class="num">' + money(s.nextAllowance) + '</b>/ngày.';
     var note = !s.spentToday ? 'giỏi quá ♡' : tSt === 'over' ? 'từ từ thôi ♡' : 'từng bước nhỏ ♡';
     html += '<section class="greet"><div class="greet-text"><div class="greet-hi">' + greetWord() + '</div><h1 class="greet-h">' + head + '</h1><p class="greet-sub">' + sub + '</p></div>' +
       mascot(mood, 'greet-mascot') + '<span class="hand" aria-hidden="true">' + note + '</span></section>';
@@ -421,9 +458,10 @@
     if (s.budget) {
       html += '<div class="hero-wrap"><button type="button" class="soft-card" data-go="report"><span class="sc-ic">' + ART.leaf + '</span>' +
         '<span class="sc-t"><b>Mức chi mỗi ngày: <span class="num">' + money(s.allowance) + '</span></b><span>' +
-        (s.allowance ? 'Tiền sinh hoạt còn lại ÷ ' + s.daysLeft + ' ngày còn lại' : 'Đã dùng hết tiền sinh hoạt của tháng') + '</span></span><span class="chev">›</span></button>' +
-        progress(s.dailyToday, s.allowance, tSt) +
-        '<div class="budget-sub"><span>Hôm nay đã dùng <b class="num">' + money(s.dailyToday) + '</b></span><span class="status ' + tSt + '">' + statusLabel(tSt) + '</span></div></div>';
+        (s.allowance ? 'Ngân sách còn lại ÷ ' + s.daysLeft + ' ngày còn lại' : 'Đã dùng hết ngân sách của tháng') + '</span></span><span class="chev">›</span></button>' +
+        progress(s.spentToday, s.allowance, tSt) +
+        '<div class="budget-sub"><span>Hôm nay đã dùng <b class="num">' + money(s.spentToday) + '</b></span><span class="status ' + tSt + '">' + statusLabel(tSt) + '</span></div>' +
+        nextHtml(s) + '</div>';
     }
 
     // Ô truy cập nhanh
@@ -450,7 +488,7 @@
     }
 
     if (s.budget) html += '<section class="card"><div class="card-head"><h3>Chuỗi giữ mức tuần này</h3><span class="tag gold">' + wk.got + '/' + wk.past + ' ngày</span></div>' + wk.html +
-      '<div class="stamp-sum">Ngày giữ mức: chi sinh hoạt ≤ <b class="num">' + compact(s.dailyBase) + '</b> (không tính khoản cố định).</div></section>';
+      '<div class="stamp-sum">Ngày giữ mức: chi trong ngày ≤ mức chi tự điều chỉnh của ngày đó.</div></section>';
 
     var rows = budgetRows(s.monthTx);
     if (rows.length) {
@@ -483,14 +521,15 @@
     var html = '', got = 0, past = 0;
     for (var i = 0; i < 7; i++) {
       var d = addDays(now, i - dow), ds = ymd(d);
-      var spent = sum(state.tx.filter(function (x) { return x.date === ds && x.type !== 'saved' && s.isDaily(x); }));
+      var spent = sum(state.tx.filter(function (x) { return x.date === ds && x.type !== 'saved' && inBudget(x); }));
+      var lim = ds > t ? 0 : allowanceOn(ds);
       var cls = '', ic = '';
       if (ds > t) { cls = 'future'; }
-      else if (spent <= (ds === t && s.allowance ? Math.min(s.allowance, s.dailyBase) : ds === t ? 0 : s.dailyBase) || (ds === t && !spent)) { cls = 'ok'; ic = '✓'; if (ds < t) got++; }
+      else if (spent <= lim || (ds === t && !spent)) { cls = 'ok'; ic = '✓'; if (ds < t) got++; }
       else { cls = 'over'; ic = '✕'; }
       if (ds < t) past++;
       if (ds === t) cls += ' today';
-      html += '<div class="stamp ' + cls + '" title="' + DOW[d.getDay()] + ': ' + money(spent) + '"><span class="s-ic">' + ic + '</span>' + (ds === t ? 'Nay' : DOW[d.getDay()]) + '</div>';
+      html += '<div class="stamp ' + cls + '" title="' + DOW[d.getDay()] + ': ' + money(spent) + (ds > t ? '' : ' / mức ' + money(lim)) + '"><span class="s-ic">' + ic + '</span>' + (ds === t ? 'Nay' : DOW[d.getDay()]) + '</div>';
     }
     return { html: '<div class="stamps">' + html + '</div>', got: got, past: past };
   }
@@ -600,8 +639,10 @@
     // Ngân sách & hạn mức quy đổi theo kỳ: tuần = 7/số ngày tháng, năm = ×12
     var factor = R.period === 'month' ? 1 : R.period === 'year' ? 12 : 7 / daysInMonth(cur.start.getFullYear(), cur.start.getMonth());
     var budget = (+S.monthlyBudget || 0) * factor;
-    var used = budget ? total / budget : 0;
-    var bSt = budgetStatus(total, budget);
+    // Ngân sách tính trên mọi khoản chi trừ hạng mục nằm ngoài ngân sách (Đầu tư…)
+    var bTotal = sum(list.filter(inBudget)), outBudget = total - bTotal;
+    var used = budget ? bTotal / budget : 0;
+    var bSt = budgetStatus(bTotal, budget);
     var paceFrac = running ? elapsed / periodDays : 1;
 
     // 1. KPI
@@ -609,17 +650,17 @@
       '<div class="kpi main"><div class="k">Tổng chi tiêu</div><div class="row"><div class="v num">' + money(total) + '</div>' + deltaHtml(total, prevComparable, prevLabel) + '</div>' +
       '<div class="s">' + list.length + ' khoản · trung bình ' + money(total / elapsed) + '/ngày</div></div>' +
       '<div class="kpi"><div class="k">Ngân sách</div><div class="v num">' + (budget ? money(budget) : '—') + '</div><div class="s">' + (budget ? 'Đã dùng <b>' + Math.round(used * 100) + '%</b>' : 'Chưa đặt') + '</div></div>' +
-      '<div class="kpi"><div class="k">' + (total <= budget || !budget ? 'Còn lại' : 'Vượt') + '</div><div class="v num">' + (budget ? money(Math.abs(budget - total)) : '—') + '</div><div class="s">' + (budget ? '<span class="status ' + bSt + '">' + statusLabel(bSt) + '</span>' : '&nbsp;') + '</div></div>' +
+      '<div class="kpi"><div class="k">' + (bTotal <= budget || !budget ? 'Còn lại' : 'Vượt') + '</div><div class="v num">' + (budget ? money(Math.abs(budget - bTotal)) : '—') + '</div><div class="s">' + (budget ? '<span class="status ' + bSt + '">' + statusLabel(bSt) + '</span>' : '&nbsp;') + '</div></div>' +
       '<div class="kpi"><div class="k">Để dành</div><div class="v num">' + money(saved) + '</div><div class="s">' + savedList.length + ' lần không mua</div></div>' +
       '</div>';
 
     // 2. Tổng chi so với ngân sách
     if (budget) {
-      var scaleMax = Math.max(budget, total) * 1.04;
-      var projected = running && elapsed ? total / elapsed * periodDays : total;
+      var scaleMax = Math.max(budget, bTotal) * 1.04;
+      var projected = running && elapsed ? bTotal / elapsed * periodDays : bTotal;
       html += '<section class="card full"><div class="card-head"><h3>Tổng chi so với ngân sách</h3><span class="status ' + bSt + '">' + statusLabel(bSt) + '</span></div>' +
-        '<div class="cmp-top"><span>Đã chi <b class="num">' + money(total) + '</b></span><span class="val num">' + money(budget) + ' <small>ngân sách</small></span></div>' +
-        '<div class="bullet big ' + bSt + '"><span class="fill" style="width:' + (total / scaleMax * 100).toFixed(1) + '%"></span>' +
+        '<div class="cmp-top"><span>Đã chi <b class="num">' + money(bTotal) + '</b>' + (outBudget ? ' <small>(ngoài ngân sách: ' + money(outBudget) + ')</small>' : '') + '</span><span class="val num">' + money(budget) + ' <small>ngân sách</small></span></div>' +
+        '<div class="bullet big ' + bSt + '"><span class="fill" style="width:' + (bTotal / scaleMax * 100).toFixed(1) + '%"></span>' +
         '<span class="limit" style="left:' + (budget / scaleMax * 100).toFixed(1) + '%"></span>' +
         (running ? '<span class="pace" style="left:' + (budget * paceFrac / scaleMax * 100).toFixed(1) + '%"></span>' : '') + '</div>' +
         '<div class="cmp-sub"><span>Đã dùng ' + Math.round(used * 100) + '% ngân sách' + (running ? ' · đã qua ' + Math.round(paceFrac * 100) + '% thời gian' : '') + '</span>' +
@@ -819,9 +860,10 @@
     html += '<section class="card" id="budgetCard"><h3>Ngân sách tháng</h3><label class="field"><span class="field-label">Tổng được chi mỗi tháng</span>' +
       '<input id="monthlyBudget" inputmode="decimal" placeholder="vd: 8tr" value="' + (+S.monthlyBudget ? nf.format(+S.monthlyBudget) : '') + '"></label>' +
       '<p class="help">Gõ nhanh: 8tr, 8.000.000… App dùng số này để tính <b>mức được chi mỗi ngày</b>.</p>' +
-      '<div class="field-label">Khoản cố định (không tính vào mức chi mỗi ngày)</div><div class="check-grid">' +
+      '<p class="help">Mức chi mỗi ngày = ngân sách còn lại ÷ số ngày còn lại. Tiêu lố hôm nay thì các ngày sau tự giảm, tiêu ít thì tự tăng.</p>' +
+      '<div class="field-label">Không tính vào ngân sách tháng (vd: Đầu tư)</div><div class="check-grid">' +
       S.categories.map(function (c) {
-        return '<label><input type="checkbox" data-excl="' + esc(c.name) + '"' + ((S.excludeFromDaily || []).indexOf(c.name) >= 0 ? ' checked' : '') + '> ' + c.icon + ' ' + esc(c.name) + '</label>';
+        return '<label><input type="checkbox" data-excl="' + esc(c.name) + '"' + ((S.excludeFromBudget || []).indexOf(c.name) >= 0 ? ' checked' : '') + '> ' + c.icon + ' ' + esc(c.name) + '</label>';
       }).join('') + '</div></section>';
 
     html += '<section class="card" id="budgets"><div class="card-head"><h3>Hạn mức theo nhóm</h3><button class="link" id="addBudget">+ Thêm nhóm</button></div>' +
@@ -984,8 +1026,8 @@
     if (form.type === 'saved') {
       toast('Tuyệt! Đã để dành ' + money(amount) + ' 🌱', 'proud');
     } else if (date === today() && state.settings.monthlyBudget) {
-      var s = monthSnapshot(), left = s.allowance - s.dailyToday;
-      toast('Đã lưu ' + money(amount) + ' · ' + (left >= 0 ? 'hôm nay còn ' + money(left) : 'vượt mức hôm nay ' + money(-left)), left >= 0 ? 'ok' : 'shocked');
+      var s = monthSnapshot(), left = s.allowance - s.spentToday;
+      toast('Đã lưu ' + money(amount) + ' · ' + (left >= 0 ? 'hôm nay còn ' + money(left) : 'vượt mức hôm nay ' + money(-left) + ' · ' + nextLine(s).toLowerCase()), left >= 0 ? 'ok' : 'shocked');
     } else toast('Đã lưu ' + money(amount));
   }
 
@@ -1124,8 +1166,8 @@
     var s = settingsCopy();
     if (t.id === 'monthlyBudget') { s.monthlyBudget = parseAmountLoose(t.value); return saveSettings(s); }
     if (t.dataset.excl) {
-      s.excludeFromDaily = (s.excludeFromDaily || []).filter(function (x) { return x !== t.dataset.excl; });
-      if (t.checked) s.excludeFromDaily.push(t.dataset.excl);
+      s.excludeFromBudget = (s.excludeFromBudget || []).filter(function (x) { return x !== t.dataset.excl; });
+      if (t.checked) s.excludeFromBudget.push(t.dataset.excl);
       return saveSettings(s);
     }
     var ge = t.closest('.group-edit');
@@ -1146,7 +1188,7 @@
         if (s.categories.some(function (x) { return x.name === nn; })) { toast('Tên đã tồn tại'); return render(); }
         c.name = nn;
         s.budgets.forEach(function (bg) { bg.cats = bg.cats.map(function (x) { return x === old ? nn : x; }); });
-        s.excludeFromDaily = (s.excludeFromDaily || []).map(function (x) { return x === old ? nn : x; });
+        s.excludeFromBudget = (s.excludeFromBudget || []).map(function (x) { return x === old ? nn : x; });
         var now = Date.now();
         state.tx = state.tx.map(function (x) {
           if (x.category !== old) return x;
@@ -1197,7 +1239,7 @@
     if (!confirm('Nhập toàn bộ dữ liệu từ tab "1. Chi tiêu" vào app?\nCó thể chạy lại – các dòng đã nhập sẽ không bị trùng.')) return;
     var btn = $('#importOld'); btn.disabled = true; btn.textContent = 'Đang nhập…';
     flushThen(function () { return api({ action: 'importLegacy' }); }).then(function (j) {
-      state.tx = j.tx; if (j.settings) state.settings = Object.assign({}, DEFAULT_SETTINGS, j.settings);
+      state.tx = j.tx; if (j.settings) state.settings = withDefaults(j.settings);
       state.lastSync = Date.now(); save(); alert(j.message);
     }).catch(function (e) { alert('Lỗi: ' + e.message); }).then(render);
   }

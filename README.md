@@ -24,7 +24,7 @@ Ghi chi tiêu trong vài giây, xem báo cáo mỗi ngày và giữ ngân sách.
 | | So với cách ghi trên Google Sheet trước đây |
 |---|---|
 | ⚡ **Ghi nhanh**: gõ `45` = 45.000₫, `1.2tr` = 1.200.000₫; hạng mục hay dùng tự lên đầu; gợi ý ghi chú cũ | Không phải mở sheet, cuộn xuống cuối, gõ ngày, chọn hạng mục |
-| 🎯 **Mức được chi hôm nay** = (ngân sách tháng − khoản cố định − đã chi) ÷ số ngày còn lại, tự cập nhật | Trước đây phải tự viết công thức `=G/27` mỗi tháng |
+| 🎯 **Mức được chi hôm nay** = (ngân sách tháng − đã chi đến hết hôm qua) ÷ số ngày còn lại. Tiêu lố hôm nay thì các ngày sau tự giảm, tiêu ít thì tự tăng (khoản Đầu tư không tính vào ngân sách) | Trước đây phải tự viết công thức `=G/27` mỗi tháng |
 | 🚦 **Hạn mức theo nhóm** (Ăn uống, Coffee học bài, Quần áo & mỹ phẩm…) có cảnh báo ✓ Ổn / ⚠ Sắp hết / ✕ Vượt | Trước đây phải chép lại bảng `SUMIF` cho từng tháng |
 | 🔮 **Dự báo cuối tháng**: cảnh báo sớm nếu đang chi quá tay | Chưa có |
 | 📊 **Báo cáo** theo tuần / tháng / năm: biểu đồ theo ngày, theo hạng mục, so sánh với kỳ trước, xu hướng 12 tháng, 5 khoản lớn nhất, nhận xét tự động | Chưa có |
